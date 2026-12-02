@@ -1,0 +1,51 @@
+{
+  "version": "workflows-2026.12.03",
+  "note": "流程模板。作业三要求「相对通用可定制的 SE workflow，在不同项目产品需求下都能用」，这里是可选项的定义处。engine 按 selected 的 stages 裁剪，未列出的阶段不执行、门禁不计算。",
+  "templates": {
+    "standard": {
+      "id": "standard",
+      "label": "标准判据型",
+      "summary": "六阶段全跑：定题 → 多体讨论 → 建设方案 → 多方评价 → 需求规格 → 人工签收 → 实现交付。适合需要完整证据链与群体收敛的项目。",
+      "best_for": ["有明确多角色利益冲突", "需要留痕与事后追溯", "需求易变、需要显式签收"],
+      "stages": ["S0", "S1", "S2", "S3", "S4", "S5", "DEV"],
+      "gates": ["G0", "G1", "G2", "G3", "G4", "G5"],
+      "discussion_rounds": 5,
+      "support_threshold": 0.8,
+      "requires_signoff": true
+    },
+    "lean": {
+      "id": "lean",
+      "label": "轻量快速型",
+      "summary": "略过多体评价，定题后直接出方案、出规格、签收即实现。适合需求清晰、单人主导、时间紧的任务。",
+      "best_for": ["需求已明确", "不需要多角色评审", "快速验证想法"],
+      "stages": ["S0", "S2", "S4", "S5", "DEV"],
+      "gates": ["G0", "G2", "G4", "G5"],
+      "discussion_rounds": 2,
+      "support_threshold": 0.6,
+      "requires_signoff": true
+    },
+    "rigorous": {
+      "id": "rigorous",
+      "label": "严谨评审型",
+      "summary": "讨论轮次加码、门禁更严、强制每席表态，交付前必须全绿。适合高风险、对外交付、需要审计的项目。",
+      "best_for": ["对外交付或合规要求", "高风险高投入", "需要逐条追溯证据"],
+      "stages": ["S0", "S1", "S2", "S3", "S4", "S5", "DEV"],
+      "gates": ["G0", "G1", "G2", "G3", "G4", "G5"],
+      "discussion_rounds": 8,
+      "support_threshold": 1.0,
+      "requires_signoff": true
+    },
+    "explore": {
+      "id": "explore",
+      "label": "探索验证型",
+      "summary": "只跑到需求规格就停，不进实现。适合先摸清需求边界、再决定要不要做的探索阶段。",
+      "best_for": ["早期概念验证", "先定范围不做开发", "多方对齐需求边界"],
+      "stages": ["S0", "S1", "S2", "S4"],
+      "gates": ["G0", "G1", "G2", "G4"],
+      "discussion_rounds": 3,
+      "support_threshold": 0.75,
+      "requires_signoff": false
+    }
+  },
+  "default": "standard"
+}

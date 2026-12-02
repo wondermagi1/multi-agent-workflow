@@ -75,6 +75,41 @@ def _json_object(value: str | bytes) -> dict:
     return result
 
 
+def _subject(spec_text: str) -> str:
+    """从设计规格里提炼「做的是什么」，用于需求标题。
+
+    取第一个分句并砍掉动词前缀。遇到冒号时优先取冒号前那一段——
+    「生成一个校园交易平台：学生发布…」要的是「校园交易平台」，
+    而不是把功能列表也塞进标题。
+    """
+    text = " ".join(str(spec_text or "").split())
+    if not text:
+        return ""
+    for sep in ("：", ":", "。", "；", "\n"):
+        head, found, _rest = text.partition(sep)
+        if found and head.strip():
+            text = head.strip()
+            break
+    for sep in ("，", ",", ";", "."):
+        head, found, _rest = text.partition(sep)
+        if found and head.strip():
+            text = head.strip()
+            break
+    # 长前缀优先，否则「帮我做一个X」会先被「帮我」截掉留下「做一个X」。
+    for prefix in ("请帮我做一个", "请帮我做个", "请帮我做", "请帮我生成", "请帮我设计",
+                   "帮我做一个", "帮我做个", "帮我做", "帮我生成", "帮我设计",
+                   "请生成一个", "请设计一个", "请做一个", "请开发一个",
+                   "生成一个", "设计一个", "开发一个", "做一个",
+                   "生成", "设计", "开发", "请帮我", "帮我", "请", "做"):
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+            break
+    # 剩下的孤立量词：「一个小红书…」→「小红书…」
+    if text.startswith("一个") or text.startswith("一款") or text.startswith("一款"):
+        text = text[2:].strip()
+    return text[:24]
+
+
 def _usage(raw: dict | None, model: str, elapsed_ms: int, live: bool) -> dict:
     raw = raw if isinstance(raw, dict) else {}
 
@@ -275,7 +310,17 @@ def _demo_data(role: str, payload: dict) -> dict:
     if kind == "synthesis":
         return {"summary": f"汇总“{goal}”的共同方向", "decisions": ["依据已公开的观点及主持人决定确定工作范围"]}
     if kind == "plan":
-        return {"title": goal, "scope": "按已确认的核心目标划定首阶段交付范围。", "approach": "先确认对象与依赖，再完成核心流程和独立验证。", "resources": "按当前版本的职责和运行预算调度。", "risks": ["输入变化可能使上游决定失效", "关键依赖缺失时需要等待处理"], "validation": ["逐项核对核心目标与交付物", "验证异常路径和签收条件"]}
+        candidates = payload.get("candidates") or []
+        kept = [item.get("id") for item in candidates if isinstance(item, dict) and item.get("id")]
+        kept_text = "、".join(kept[:2]) if kept else "C-1、C-2"
+        dropped = kept[2] if len(kept) > 2 else "其余候选"
+        # 契约 §3 G2：approach 必须说明保留/放弃了哪些候选方向及理由，否则 G2 不该放行。
+        return {"title": goal, "scope": "按已确认的核心目标划定首阶段交付范围。",
+                "approach": f"保留 {kept_text} 作为首阶段主线，放弃 {dropped} 的并行推进，"
+                            f"理由是首阶段资源只够支撑一条主链，并行会让依赖汇合点无法验收。",
+                "resources": "按当前版本的职责和运行预算调度。",
+                "risks": ["输入变化可能使上游决定失效", "关键依赖缺失时需要等待处理"],
+                "validation": ["逐项核对核心目标与交付物", "验证异常路径和签收条件"]}
     if kind == "evaluation":
         reason, scores = {
             "product": ("方案覆盖核心目标，分期有助于控制首轮范围。", (5, 4, 4, 3, 4)),
@@ -287,10 +332,30 @@ def _demo_data(role: str, payload: dict) -> dict:
             {"dimension": dimension, "score": score} for dimension, score in zip(dimensions, scores)
         ], "constraint_violations": []}
     if kind == "requirements":
-        source = claims[0] if claims else "P-1"
+        # 流程模板可能没有 S1（群体讨论），此时没有 claim 可引用，
+        # 溯源到方案本身。用 payload 里给的真实 id，不要硬编 P-1。
+        ids = _valid_ids(payload.get("claims") or [])
+        plan_payload = payload.get("plan") or {}
+        plan_id = plan_payload.get("id") if isinstance(plan_payload, dict) else None
+        source = ids[0] if ids else (plan_id or "PLAN-1")
+        second = ids[1] if len(ids) > 1 else source
+        # 作业三：输入是设计规格 design spec，需求条目要真的体现规格内容，
+        # 不能是「交付“本次议题”」这种占位符。
+        spec_text = str(payload.get("spec_text") or "").strip()
+        subject = _subject(spec_text) or goal
+        if not spec_text:
+            # 没有规格原文时明确标注，而不是假装有内容。
+            return {"requirements": [
+                {"title": "未提供设计规格，无法生成可验收的需求条目",
+                 "acceptance": "回到定题阶段，补充设计规格后再生成。", "source_id": source},
+            ]}
         return {"requirements": [
-            {"title": f"交付“{goal}”的确认范围及主要成果", "acceptance": "每项已确认目标都有对应成果及可核查判据。", "source_id": source},
-            {"title": "约束和异常处理可追溯", "acceptance": "每项阻塞都有责任角色、依据和继续条件；受影响的结果标注对应版本。", "source_id": claims[1] if len(claims) > 1 else source},
+            {"title": f"{subject}：交付范围与核心功能",
+             "acceptance": f"逐条对照设计规格中关于「{subject}」的目标，每项都有可核查的产出。",
+             "source_id": source},
+            {"title": f"{subject}：边界条件与异常处理",
+             "acceptance": "每项阻塞都有责任角色、依据和继续条件；受影响的结果标注对应版本。",
+             "source_id": second},
         ]}
     return {"summary": f"针对“{goal}”完成结构化分析。", "role": role}
 

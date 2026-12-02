@@ -1,0 +1,49 @@
+{
+  "version": "gates-2026.12.02",
+  "support_threshold": 0.8,
+  "max_rounds": 5,
+  "score_min": 1,
+  "score_max": 5,
+  "min_candidates": 2,
+  "min_plan_approach_chars": 40,
+  "gates": {
+    "G0": {
+      "title": "定题",
+      "checks": ["G0.brief", "G0.constraints", "G0.tasks", "G0.seats", "G0.hitl1"]
+    },
+    "G1": {
+      "title": "讨论",
+      "checks": ["G1.proposals", "G1.candidates", "G1.objections", "G1.stances", "G1.support", "G1.rounds"]
+    },
+    "G2": {
+      "title": "方案",
+      "checks": ["G2.fields", "G2.candidates", "G2.comparability", "G2.risks_validation"]
+    },
+    "G3": {
+      "title": "评价",
+      "checks": ["G3.reviews", "G3.plan_version", "G3.verdicts", "G3.scores", "G3.objections"]
+    },
+    "G4": {
+      "title": "规格",
+      "checks": ["G4.items", "G4.traceability", "G4.titles", "G4.unresolved"]
+    },
+    "G5": {
+      "title": "签收",
+      "checks": ["G5.confirmation", "G5.scope_items", "G5.spec_version", "G5.signer_permission", "G5.objections"]
+    }
+  },
+  "reason_codes": {
+    "expired_reply": "回复已过期，不算确认",
+    "absent_seat": "席位缺席，不计入有效赞同且不缩小分母",
+    "blocking_objection": "存在未关闭的阻塞异议",
+    "version_mismatch": "比对双方版本不一致",
+    "unknown_source": "引用了未知来源标识",
+    "duplicate_title": "标题重复",
+    "ratio_below_threshold": "有效赞同比低于阈值",
+    "plan_not_comparable": "方案未说明候选方向的保留/放弃理由",
+    "missing_artifact": "所需产物尚未生成",
+    "unregistered_field": "必填字段未登记",
+    "seats_unregistered": "席位表未登记",
+    "invalid_identity": "身份不在席位/角色枚举内"
+  }
+}
