@@ -6,17 +6,21 @@ import argparse
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
-from workflow.engine import WorkflowEngine, WorkflowError
+from workflow.engine import AUTOMATION_ACTIONS, WorkflowEngine, WorkflowError
 from workflow.provider import DeepSeekProvider, DemoProvider
-from workflow.store import RunStore
+from workflow.report import word_report
+from workflow.store import RunStore, ServiceAlreadyRunning, service_lease
 
 ROOT = Path(__file__).resolve().parent
 MAX_BODY = 24_576
+MAX_BACKGROUND_RUNS = 2
 LOGGER = logging.getLogger(__name__)
 
 
@@ -33,7 +37,53 @@ class WorkbenchServer(ThreadingHTTPServer):
     def __init__(self, port, engine, provider_name, model_tiers):
         self.engine = engine
         self.info = {"provider": provider_name, "model_tiers": model_tiers}
+        self._jobs_lock = Lock()
+        self._jobs = {}
+        self._closing = False
+        self._workers = ThreadPoolExecutor(max_workers=MAX_BACKGROUND_RUNS, thread_name_prefix="workflow")
         super().__init__(("127.0.0.1", port), WorkbenchHandler)
+
+    def submit_automation(self, run_id, action, version, command_id):
+        with self._jobs_lock:
+            if self._closing:
+                raise ApiError(503, "service_closing", "工作台正在关闭。")
+            if self.engine.command_recorded(run_id, command_id, action):
+                return self.engine.get_run(run_id)
+            if run_id in self._jobs:
+                snapshot = self.engine.get_run(run_id)
+                if snapshot.get("automatic_active"):
+                    raise ApiError(409, "automation_active", "此运行已在后台推进。")
+                self._jobs.pop(run_id)
+            if len(self._jobs) >= MAX_BACKGROUND_RUNS:
+                raise ApiError(429, "worker_capacity", "已有两个运行正在推进，暂停其中一个或稍后再试。")
+            snapshot, scheduled = self.engine.start_automation(run_id, action, version, command_id)
+            if scheduled:
+                epoch = snapshot["automation_started_version"]
+                self._jobs[run_id] = epoch
+                self._workers.submit(self._execute_automation, run_id, epoch)
+            return snapshot
+
+    def _execute_automation(self, run_id, epoch):
+        try:
+            self.engine.execute_automation(run_id, epoch)
+        except Exception as error:
+            LOGGER.error("Unexpected background failure: %s", type(error).__name__)
+        finally:
+            with self._jobs_lock:
+                if self._jobs.get(run_id) == epoch:
+                    del self._jobs[run_id]
+
+    def server_close(self):
+        with self._jobs_lock:
+            self._closing = True
+            jobs = list(self._jobs.items())
+        for run_id, epoch in jobs:
+            try:
+                self.engine.request_pause(run_id, epoch)
+            except WorkflowError:
+                pass  # The job reached a stopping point before shutdown.
+        self._workers.shutdown(wait=True)
+        super().server_close()
 
 
 class WorkbenchHandler(BaseHTTPRequestHandler):
@@ -55,7 +105,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             if url.path == "/api" or url.path.startswith("/api/"):
                 status, response = self._route(method, url.path, parse_qs(url.query))
-                self._json(status, response)
+                if isinstance(response, bytes):
+                    self._send(status, response, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+                else:
+                    self._json(status, response)
             elif method == "GET":
                 self._static(url.path)
             else:
@@ -90,9 +143,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if method == "GET":
                 return 200, {"runs": engine.list_runs()}
             data = self._read_body()
-            idea = self._text(data, "idea", 5000, required=True)
+            input_mode = self._text(data, "input_mode", 20) or "own"
+            idea = self._text(data, "idea", 5000, required=input_mode == "own")
             title = self._text(data, "title", 120) or idea[:32]
-            return 201, engine.create_run(title=title, idea=idea)
+            return 201, engine.create_run(title=title, idea=idea, input_mode=input_mode)
 
         parts = path.strip("/").split("/")
         if len(parts) < 3 or parts[:2] != ["api", "runs"]:
@@ -102,6 +156,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             raise ApiError(404, "not_found", "找不到该运行。")
         if method == "GET" and len(parts) == 3:
             return 200, engine.get_run(run_id)
+        if method == "GET" and len(parts) == 4 and parts[3] == "report.docx":
+            sequence = self._query_int(query, "seq", minimum=1) if "seq" in query else None
+            return 200, word_report(engine.get_run(run_id, at=sequence))
         if method == "GET" and len(parts) == 4 and parts[3] in {"history", "replay"}:
             return 200, engine.get_run(run_id, at=self._query_int(query, "seq", minimum=1))
         if method == "GET" and len(parts) == 4 and parts[3] == "workflow":
@@ -128,15 +185,29 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if method == "POST" and len(parts) == 4 and parts[3] == "actions":
             data = self._read_body()
             version = data.get("expected_version")
-            if type(version) is not int or version < 0:
+            if type(version) is not int or version < 1:
                 raise ApiError(400, "invalid_version", "请提供当前版本号。")
+            action = self._text(data, "action", 40, required=True)
+            command_id = self._text(data, "command_id", 120) or None
+            background = data.get("background", False)
+            if type(background) is not bool or (background and action not in AUTOMATION_ACTIONS):
+                raise ApiError(400, "invalid_background_action", "只有连续推进操作可以在后台执行。")
+            if background:
+                return 202, self.server.submit_automation(run_id, action, version, command_id)
+            if action == "pause_after_step":
+                epoch = data.get("automation_version")
+                if type(epoch) is not int or epoch < 1:
+                    raise ApiError(400, "invalid_automation_version", "请提供本次后台执行的启动版本。")
+                return 200, engine.request_pause(run_id, epoch)
             return 200, engine.command(
                 run_id,
-                action=self._text(data, "action", 40, required=True),
+                action=action,
                 expected_version=version,
                 note=self._text(data, "note", 3000),
                 objection_id=self._text(data, "objection_id", 100) or None,
-                command_id=self._text(data, "command_id", 128) or None,
+                command_id=command_id,
+                candidate_id=self._text(data, "candidate_id", 80) or None,
+                requirement_edit=data.get("requirement_edit"),
             )
         raise ApiError(404, "not_found", "找不到该接口。")
 
@@ -188,6 +259,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             "/index.html": ("index.html", "text/html; charset=utf-8"),
             "/style.css": ("style.css", "text/css; charset=utf-8"),
             "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+            "/insights.js": ("insights.js", "text/javascript; charset=utf-8"),
             "/mark.svg": ("mark.svg", "image/svg+xml"),
         }
         if path == "/favicon.ico":
@@ -233,13 +305,16 @@ def main():
     provider = DeepSeekProvider() if with_key else DemoProvider()
     model_tiers = getattr(provider, "model_tiers", {})
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    engine = WorkflowEngine(RunStore(args.db), provider)
-    with WorkbenchServer(args.port, engine, args.provider, model_tiers) as server:
-        print(f"工作台 http://127.0.0.1:{server.server_port}  |  模型模式 {args.provider}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            print("\n工作台已关闭。")
+    try:
+        with service_lease(args.db):
+            engine = WorkflowEngine(RunStore(args.db), provider)
+            with WorkbenchServer(args.port, engine, args.provider, model_tiers) as server:
+                print(f"工作台 http://127.0.0.1:{server.server_port}  |  模型模式 {args.provider}", flush=True)
+                server.serve_forever()
+    except ServiceAlreadyRunning as exc:
+        parser.exit(1, f"{exc}\n")
+    except KeyboardInterrupt:
+        print("\n工作台已关闭。")
 
 
 if __name__ == "__main__":

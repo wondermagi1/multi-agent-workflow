@@ -15,6 +15,27 @@ class VersionConflict(Exception):
     """The requested base version is no longer current."""
 
 
+class ServiceAlreadyRunning(Exception):
+    """Another workbench process owns this database."""
+
+
+@contextmanager
+def service_lease(database):
+    # Hold the process lock in a separate SQLite file so snapshot readers and writers remain independent.
+    path = Path(database).resolve()
+    connection = sqlite3.connect(str(path) + ".service-lock", timeout=0)
+    try:
+        try:
+            connection.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            raise ServiceAlreadyRunning("该数据库已在另一个工作台中运行，请打开原工作台继续。") from None
+        yield
+    finally:
+        connection.close()
+
+
 class RunStore:
     def __init__(self, path):
         self.path = Path(path)

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from pathlib import Path
@@ -81,6 +82,77 @@ class WorkbenchHttpTests(unittest.TestCase):
         self.assertEqual((status, denied["error"]["code"]), (400, "missing_field"))
         status, _ = self.request("GET", "/.env")
         self.assertEqual(status, 404)
+
+    def test_background_admission_pause_and_guided_resume(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        class SlowProvider(DemoProvider):
+            def generate(self, role, instruction, payload, tier):
+                if payload["kind"] == "brief":
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("test did not release the provider")
+                return super().generate(role, instruction, payload, tier)
+
+        self.server.engine.provider = SlowProvider()
+        _, created = self.request("POST", "/api/runs", {"title": "后台控制", "input_mode": "assisted"})
+        path = "/api/runs/" + created["id"]
+        command = {"action": "run_guided", "expected_version": created["version"],
+                   "command_id": "guided-start", "background": True}
+        status, accepted = self.request("POST", path + "/actions", command)
+        self.assertEqual(status, 202, accepted)
+        epoch = accepted["automation_started_version"]
+        self.assertTrue(entered.wait(4))
+        status, replay = self.request("POST", path + "/actions", command)
+        self.assertEqual((status, replay["automation_started_version"]), (202, epoch))
+        status, denied = self.request("POST", path + "/actions", {**command, "command_id": "another-start"})
+        self.assertEqual(status, 409, denied)
+
+        _, second = self.request("POST", "/api/runs", {"idea": "并行的第二条运行"})
+        second_path = "/api/runs/" + second["id"] + "/actions"
+        status, second_job = self.request("POST", second_path, {**command, "expected_version": second["version"]})
+        self.assertEqual(status, 202)
+        _, third = self.request("POST", "/api/runs", {"idea": "等待空位的运行"})
+        status, capacity = self.request("POST", f"/api/runs/{third['id']}/actions", {**command, "expected_version": third["version"]})
+        self.assertEqual((status, capacity["error"]["code"]), (429, "worker_capacity"))
+        status, _ = self.request("POST", second_path, {
+            "action": "pause_after_step", "expected_version": second["version"],
+            "automation_version": second_job["automation_started_version"],
+        })
+        self.assertEqual(status, 200)
+
+        _, running = self.request("GET", path)
+        self.assertIn("pause_after_step", running["allowed_actions"])
+        pause = {"action": "pause_after_step", "expected_version": created["version"], "automation_version": epoch}
+        status, denied = self.request("POST", path + "/actions", {**pause, "automation_version": epoch + 1})
+        self.assertEqual(status, 409, denied)
+        status, pending = self.request("POST", path + "/actions", pause)
+        self.assertEqual(status, 200, pending)
+        self.assertTrue(pending["pause_requested"])
+        release.set()
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                _, current = self.request("GET", path)
+                if condition(current):
+                    return current
+                time.sleep(.025)
+            self.fail("background run did not reach the expected state")
+
+        paused = wait_for(lambda run: run["status"] == "paused")
+        self.assertEqual((paused["node"], paused["resume_mode"]), ("N02", "guided"))
+        self.assertFalse(paused["automatic_active"])
+        status, pending = self.request("POST", path + "/actions", {
+            "action": "resume_automation", "expected_version": paused["version"], "background": True,
+        })
+        self.assertEqual(status, 202, pending)
+        stopped = wait_for(lambda run: run["node"] == "N11" and not run["automatic_active"])
+        self.assertEqual(stopped["waiting"]["id"], "CHOICE")
+        self.assertEqual(sum(e["type"] == "automation.started" for e in stopped["events"]), 2)
+        self.assertEqual(sum(e["type"] == "agent.started" and e["node"] == "N01" for e in stopped["events"]), 1)
 
 
 if __name__ == "__main__":

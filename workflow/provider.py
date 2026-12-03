@@ -32,10 +32,16 @@ OUTPUT_EXAMPLES = {
         "rationale": "可公开的简短依据",
         "objections": [{"type": "value", "blocking": True, "summary": "明确分歧", "claim_id": "只用给定观点标识"}],
     },
-    "synthesis": {"summary": "收敛结论", "decisions": ["结论及依据"]},
+    "options": {
+        "options": [{"title": "方案名称", "summary": "使用者可获得什么", "tradeoff": "代价或限制",
+                     "source_ids": ["只用输入中的提案编号"]}],
+        "recommended_index": 1, "reason": "推荐理由",
+    },
     "plan": {"title": "方案题目", "scope": "范围", "approach": "实施路径", "resources": "资源约束", "risks": ["关键风险"], "validation": ["验收方法"]},
     "evaluation": {"passed": True, "reason": "评分及放行建议", "scores": [], "constraint_violations": []},
     "requirements": {"requirements": [{"title": "需求条目", "acceptance": "可检验条件", "source_id": "只用给定观点或方案标识"}]},
+    "alignment": {"findings": [{"target_id": "输入中的目标编号", "status": "covered",
+                                "requirement_ids": ["对应的需求编号"], "reason": "引用具体判据或指出缺口"}]},
 }
 
 
@@ -164,6 +170,10 @@ class DeepSeekProvider:
         if payload.get("kind") == "brief":
             system += "\n任务角色只可为 product、technology、evidence 或 challenger。难度只可为 low、medium 或 high。"
             system += "依赖只包含其他任务的编号，并确保不成环。"
+        output_limit = 6000 if strong else 2400
+        if payload.get("kind") == "alignment":
+            output_limit = max(output_limit, min(6000, 400 + 140 * len(payload["targets"])))
+            system += "\n所有目标都需返回。每项理由用一句简短中文说明。"
         body = {
             "model": model,
             "messages": [
@@ -171,7 +181,7 @@ class DeepSeekProvider:
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False, allow_nan=False)},
             ],
             "response_format": {"type": "json_object"},
-            "max_tokens": 2600 if strong else 1200,
+            "max_tokens": output_limit,
             "stream": False,
             "thinking": {"type": "enabled" if strong else "disabled"},
         }
@@ -205,7 +215,7 @@ class DeepSeekProvider:
         try:
             choice = envelope["choices"][0]
             if choice.get("finish_reason") == "length":
-                raise ProviderError("DeepSeek 输出达到长度上限，请缩短任务要求后重试。", usage=usage)
+                raise ProviderError("DeepSeek 输出达到长度上限。", retryable=True, usage=usage)
             data = _json_object(choice["message"]["content"])
             if not data:
                 raise ValueError("Empty result")
@@ -272,8 +282,12 @@ def _demo_data(role: str, payload: dict) -> dict:
                 {"type": "value", "blocking": True, "summary": "先保障核心交付，或先扩展可选能力？需要明确优先级及暂不承诺的范围。", "claim_id": claims[0]},
             ]}
         return {"stance": "support", "rationale": "当前观点保留已确认的范围、交接和验收依据。", "objections": []}
-    if kind == "synthesis":
-        return {"summary": f"汇总“{goal}”的共同方向", "decisions": ["依据已公开的观点及主持人决定确定工作范围"]}
+    if kind == "options":
+        return {
+            "options": [{"title": item["title"], "summary": item["summary"], "tradeoff": item["risk"],
+                         "source_ids": [item["id"]]} for item in payload.get("proposals", [])[:3]],
+            "recommended_index": 1, "reason": "这条方向优先覆盖核心目标，适合先做第一版。",
+        }
     if kind == "plan":
         return {"title": goal, "scope": "按已确认的核心目标划定首阶段交付范围。", "approach": "先确认对象与依赖，再完成核心流程和独立验证。", "resources": "按当前版本的职责和运行预算调度。", "risks": ["输入变化可能使上游决定失效", "关键依赖缺失时需要等待处理"], "validation": ["逐项核对核心目标与交付物", "验证异常路径和签收条件"]}
     if kind == "evaluation":
@@ -291,6 +305,12 @@ def _demo_data(role: str, payload: dict) -> dict:
         return {"requirements": [
             {"title": f"交付“{goal}”的确认范围及主要成果", "acceptance": "每项已确认目标都有对应成果及可核查判据。", "source_id": source},
             {"title": "约束和异常处理可追溯", "acceptance": "每项阻塞都有责任角色、依据和继续条件；受影响的结果标注对应版本。", "source_id": claims[1] if len(claims) > 1 else source},
+        ]}
+    if kind == "alignment":
+        return {"findings": [
+            {"target_id": target["id"], "status": "uncertain", "requirement_ids": [],
+             "reason": "演示模式只验证工作流。请用一条真实输入执行对应验收场景，记录结果。"}
+            for target in payload["targets"]
         ]}
     return {"summary": f"针对“{goal}”完成结构化分析。", "role": role}
 
